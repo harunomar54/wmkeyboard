@@ -31053,6 +31053,9 @@ private fun Modifier.pointerInputKey(
                 setPressed(true)
                 onKeyPress()
                 var swiping = false
+                // A swipe on ⌫ from the start of a line takes the words after
+                // the cursor, the way a hold there takes the letters.
+                var swipeAhead = false
                 // An upward swipe, and whether the whole field is selected for it.
                 var clearing = false
                 var clearArmed = false
@@ -31079,16 +31082,17 @@ private fun Modifier.pointerInputKey(
                 val repeat = scope.launch {
                     delay(keyRepeat.startDelayMs.toLong())
                     longPressFired = true
-                    // Held at the start of a line, ⌫ takes the words after the
-                    // cursor instead, as BlackBerry's did.
-                    val ahead = !forward && deleteSwipe.holdGoesForward()
+                    // Held at the start of a line, ⌫ takes the text after the
+                    // cursor instead, as BlackBerry's did, at the same pace and
+                    // by the same unit as any other held delete.
+                    val ahead = !forward && deleteSwipe.goesForward()
                     while (if (ahead) canForwardDelete() else canDeleteHere()) {
                         repeatFeedback(vibrateOnRepeat, soundOnRepeat, onKeyPress, onKeySound, onKeyHaptic)
                         // Through the swipe's own delete rather than the key's:
                         // a word clear is the swipe's one-step call, and going
                         // by the key would repeat a single character.
-                        if (ahead || holdWords) deleteSwipe.onDeleteUnit(true, ahead || forward) else onKeyRepeat(key)
-                        delay(if (ahead) keyRepeat.wordDeleteMs.toLong() else repeatMs)
+                        if (ahead || holdWords) deleteSwipe.onDeleteUnit(holdWords, ahead || forward) else onKeyRepeat(key)
+                        delay(repeatMs)
                     }
                 }
                 // Cancelled with the finger down (see the flick key's handler),
@@ -31168,10 +31172,12 @@ private fun Modifier.pointerInputKey(
                             swiping = true
                             repeat.cancel()
                             anchorX = down.position.x
+                            swipeAhead = !forward && deleteSwipe.goesForward()
                         }
                         if (swiping) {
                             // Claim the drag so nothing upstream reinterprets it.
                             change.consume()
+                            val eatsForward = forward || swipeAhead
                             // How far the finger has gone *the way the deletion
                             // goes* since the anchor; negative is a drag back.
                             fun travelled(): Float = (change.position.x - anchorX) * dir
@@ -31183,7 +31189,7 @@ private fun Modifier.pointerInputKey(
                                 // the preview starts shrinking again.
                                 val step = stepPx(taken)
                                 if (previewing) {
-                                    val covered = deleteSwipe.onSelect(taken + 1, byWord, forward)
+                                    val covered = deleteSwipe.onSelect(taken + 1, byWord, eatsForward)
                                     if (covered >= 0) {
                                         // A preview that stops growing has reached
                                         // the start of the text: no buzz, and no
@@ -31202,11 +31208,11 @@ private fun Modifier.pointerInputKey(
                                     previewing = false
                                     taken = 0
                                 }
-                                if (!canDeleteHere()) break
+                                if (!(if (eatsForward) canForwardDelete() else canDelete())) break
                                 anchorX += step * dir
                                 taken++
                                 stepFeedback()
-                                deleteSwipe.onDeleteUnit(byWord, forward)
+                                deleteSwipe.onDeleteUnit(byWord, eatsForward)
                             }
                             if (previewing) {
                                 // Dragging back gives the text back a unit at a
@@ -31217,7 +31223,7 @@ private fun Modifier.pointerInputKey(
                                     anchorX -= stepPx(taken - 1) * dir
                                     taken--
                                     stepFeedback()
-                                    deleteSwipe.onSelect(taken, byWord, forward)
+                                    deleteSwipe.onSelect(taken, byWord, eatsForward)
                                 }
                             } else if (travelled() < 0f) {
                                 // Nothing to give back once the text is gone, so a
@@ -31715,9 +31721,9 @@ private fun Modifier.pointerInputKey(
                                             // runs out at the other end of the text,
                                             // so it polls its own predicate.
                                             // Held at the start of a line, ⌫
-                                            // takes the words after the cursor
+                                            // takes the text after the cursor
                                             // instead, as BlackBerry's did.
-                                            val ahead = deletesBack && deleteSwipe.holdGoesForward()
+                                            val ahead = deletesBack && deleteSwipe.goesForward()
                                             while (
                                                 when {
                                                     ahead -> canForwardDelete()
@@ -31735,11 +31741,11 @@ private fun Modifier.pointerInputKey(
                                                 // itself only ever takes one
                                                 // character.
                                                 if (ahead || holdWords) {
-                                                    deleteSwipe.onDeleteUnit(true, ahead || deletesFwd)
+                                                    deleteSwipe.onDeleteUnit(holdWords, ahead || deletesFwd)
                                                 } else {
                                                     onKeyRepeat(key)
                                                 }
-                                                delay(if (ahead) keyRepeat.wordDeleteMs.toLong() else intervalMs)
+                                                delay(intervalMs)
                                             }
                                         } else if (key.clipboardAction != null) {
                                             // Clipboard shortcut replaces the alternates popup

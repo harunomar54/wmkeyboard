@@ -11111,7 +11111,7 @@ open class WMKeyboardService : InputMethodService() {
             }
             KeyAction.Shift -> onShift()
             KeyAction.CapsLock -> onCapsLock()
-            KeyAction.Delete -> trackDeletion(::onDelete)
+            KeyAction.Delete -> onBackspacePress()
             KeyAction.ForwardDelete -> trackForwardDeletion(::onForwardDelete)
             KeyAction.Space -> {
                 onSpace()
@@ -17958,18 +17958,13 @@ open class WMKeyboardService : InputMethodService() {
     private val deleteSwipeSteps = ArrayList<Int>()
 
     /**
-     * One step of a delete swipe that deletes as it goes (the preview turned
-     * off, or an editor that could not show one), and one tick of a hold that
-     * clears words (issue #216).
-     */
-    /**
-     * Whether a held backspace takes the words after the cursor instead, as
+     * Whether a held or swiped backspace takes the text after the cursor, as
      * BlackBerry's did: with the cursor at the start of a line (or of the
      * field) in the app's own field, where deleting backwards would only eat
      * the line break and run on into the line above. Never inside one of the
      * keyboard's own boxes, a word still being typed, or a selection.
      */
-    fun backspaceHoldGoesForward(): Boolean {
+    fun backspaceGoesForward(): Boolean {
         val state = _uiState.value
         if (state.captureTarget() != null || composing.isNotEmpty()) return false
         if (state.panel == PanelMode.HANDWRITING || keyboardHandwriteActive(state)) return false
@@ -17981,6 +17976,37 @@ open class WMKeyboardService : InputMethodService() {
         return after.isNotEmpty()
     }
 
+    /** When a backspace press last deleted backwards; see [onBackspacePress]. */
+    private var lastBackspaceAt = 0L
+
+    /**
+     * One press of ⌫. At the very start of the field there is nothing before
+     * the cursor, so it takes the letter after it instead of doing nothing. At
+     * the start of a later line it still joins the line to the one above.
+     *
+     * A press right behind another one stays a backspace: quick taps clearing
+     * the text before the cursor must not run on into the text after it. So
+     * does any press in a web page, where a block of a rich editor reads as a
+     * field of its own and backspace at its start joins it to the block above.
+     */
+    private fun onBackspacePress() {
+        val now = SystemClock.uptimeMillis()
+        val inRun = lastBackspaceAt != 0L && now - lastBackspaceAt < BACKSPACE_RUN_MS
+        if (!inRun && keypadSum == null && brailleWord.isEmpty() && !morse.isPending && !isWebEditField() &&
+            backspaceGoesForward() && currentInputConnection?.getTextBeforeCursor(1, 0)?.isEmpty() == true
+        ) {
+            trackForwardDeletion(::onForwardDelete)
+            return
+        }
+        lastBackspaceAt = now
+        trackDeletion(::onDelete)
+    }
+
+    /**
+     * One step of a delete swipe that deletes as it goes (the preview turned
+     * off, or an editor that could not show one), and one tick of a hold that
+     * clears words (issue #216).
+     */
     fun onDeleteSwipeUnit(byWord: Boolean, forward: Boolean) {
         if (forward) {
             trackForwardDeletion(if (byWord) ::onForwardDeleteWord else ::onForwardDelete)
@@ -40054,7 +40080,7 @@ open class WMKeyboardService : InputMethodService() {
             onSelectAll = ::onDeleteSwipeSelectAll,
             onCommit = ::onDeleteSwipeCommit,
             onCancel = ::onDeleteSwipeCancel,
-            holdGoesForward = ::backspaceHoldGoesForward,
+            goesForward = ::backspaceGoesForward,
         )
     }
 
@@ -59810,6 +59836,9 @@ private const val OCTOPUS_POOL_DEPTH = 4
 private const val SPACEBAR_FLASH_MS = 1600L
 /** How much of the field in front of the caret a multi-word trigger's preview reads. */
 private const val PREFIX_PREVIEW_WINDOW = 80
+
+/** Backspace presses closer together than this are one run, and keep deleting backwards. */
+private const val BACKSPACE_RUN_MS = 700L
 
 private class GesturePreviewRequest(
     val points: List<GesturePoint>,
