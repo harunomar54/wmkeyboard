@@ -168,6 +168,9 @@ import com.wasimaster.wmkeyboard.core.tools.LiveTypingSpeed
 import com.wasimaster.wmkeyboard.core.tools.TypingStatsMath
 import com.wasimaster.wmkeyboard.ime.ui.LiveWpmReadout
 import com.wasimaster.wmkeyboard.ime.ui.SpacebarSnippetPreview
+import com.wasimaster.wmkeyboard.core.quran.QuranReference
+import com.wasimaster.wmkeyboard.core.quran.QuranSurahs
+import com.wasimaster.wmkeyboard.core.quran.QuranVerses
 import com.wasimaster.wmkeyboard.ime.ui.KEEP_TYPED_SPACE
 import com.wasimaster.wmkeyboard.core.tools.ContactPhones
 import com.wasimaster.wmkeyboard.core.emoji.AnimatedEmoji
@@ -14239,7 +14242,8 @@ open class WMKeyboardService : InputMethodService() {
             // second-guessed.
             val committedWord = commitComposing(
                 ic,
-                autocorrect = endsWord && state.settings.correction.enabledFor(state.language.id) &&
+                autocorrect = endsWord && !QuranReference.isLead(composing) &&
+                    state.settings.correction.enabledFor(state.language.id) &&
                     state.settings.correction.onPunctuation,
                 fixApostrophes = endsWord && state.settings.autoText.apostrophe,
                 expandPatterns = endsWord,
@@ -14376,6 +14380,7 @@ open class WMKeyboardService : InputMethodService() {
             // Email fields commit straight through (no composing buffer), so the
             // contact-email strip has to be refreshed off the committed text.
             if (emailFieldForceActive(state)) refreshEmailFieldSuggestions()
+            previewQuranReference(ic, text, state)
         }
     }
 
@@ -18468,7 +18473,7 @@ open class WMKeyboardService : InputMethodService() {
             autocorrect = state.settings.correction.enabledFor(state.language.id),
             fixApostrophes = state.settings.autoText.apostrophe,
             expandPatterns = true,
-        ) || tryUncomposedTrigger(ic, state, endedBySpace = true)
+        ) || tryUncomposedTrigger(ic, state, endedBySpace = true) || tryQuranReference(ic, state)
         if (!committed) noteUncomposedRecentWord(ic, state)
         // The expansion left the caret inside itself, at its {cursor} marker.
         // A space committed there lands in the middle of the text the snippet
@@ -20426,6 +20431,10 @@ open class WMKeyboardService : InputMethodService() {
         val taps = composingTouchFrame()
         val tapKeys = suggestionEngine?.touchModel
 
+        // `:255` in the buffer reads as an emoji query, and behind a `2` it is
+        // the rest of a verse's number.
+        if (expandPatterns && tryQuranReference(ic, state)) return true
+
         // An abandoned inline emoji query (":smi" then space) is literal text:
         // never transliterated, autocorrected, or learned as a word.
         if (inlineEmojiQuery() != null) {
@@ -20476,6 +20485,7 @@ open class WMKeyboardService : InputMethodService() {
                 )
                 return true
             }
+            if (expandPatterns && trySurahName(ic, typed, state)) return true
             if (expandPatterns && tryPatternExpansion(ic, typed, state)) return true
         }
         // Conversion IME (Pinyin, Japanese): flush the whole reading as a
@@ -20916,7 +20926,12 @@ open class WMKeyboardService : InputMethodService() {
      * [original] is the text the expansion replaced, when one backspace should
      * be able to put it back, and null when the expansion cannot be undone.
      */
-    private fun afterSnippetExpansion(inserted: String, original: String?, caretParked: Boolean) {
+    private fun afterSnippetExpansion(
+        inserted: String,
+        original: String?,
+        caretParked: Boolean,
+        revertMax: Int = SNIPPET_REVERT_MAX,
+    ) {
         // The buffer became boilerplate, not a spelling of anything.
         revision = null
         composing = StringBuilder()
@@ -20931,7 +20946,7 @@ open class WMKeyboardService : InputMethodService() {
         invalidateExpectedSelection()
         swallowTerminatorAfterCommit = caretParked
         lastRevertible = original
-            ?.takeIf { inserted.length <= SNIPPET_REVERT_MAX }
+            ?.takeIf { inserted.length <= revertMax }
             ?.let { RevertibleCommit(RevertibleCommit.Kind.SNIPPET, original = it, committed = inserted) }
         if (lastRevertible != null) armRevertGuard()
         _uiState.update {
@@ -21366,6 +21381,8 @@ open class WMKeyboardService : InputMethodService() {
             // "الله اك") outranks a one-word one, as on the commit path.
             (prefixTriggerSnippet(typed) ?: snippetStore.matchTrigger(typed)?.takeIf { !snippetStore.offers(it) })
                 ?.let { s -> if ('{' in s.text || '$' in s.text) s.label else s.text }
+                .let { it ?: surahNamed(currentInputConnection, typed, state)?.text }
+                .let { it ?: currentInputConnection?.let { ic -> quranReference(ic, state)?.label } }
                 ?.lineSequence()?.firstOrNull()?.take(40)
         }
         if (SpacebarSnippetPreview.text.value != preview) SpacebarSnippetPreview.text.value = preview
@@ -21411,10 +21428,86 @@ open class WMKeyboardService : InputMethodService() {
         SpacebarSnippetPreview.text.value = null
         SpacebarSnippetPreview.promise.value = null
         if (typed.isEmpty() || composer.isTransliterating || composer.isConversion) {
+            // A verse number is not a word being written, but it is as typed too.
+            keepQuranReference = true
             handleKey(Key(label = " ", action = KeyAction.Space))
+            keepQuranReference = false
             return
         }
         onSuggestionTapped(typed)
+    }
+
+    /** The space under way keeps a verse reference as it was typed. See [keepTypedWord]. */
+    private var keepQuranReference = false
+
+    private val quranVerses by lazy {
+        QuranVerses { path -> runCatching { assets.open(path) }.getOrNull() }
+    }
+
+    private fun takesQuranText(state: KeyboardUiState): Boolean =
+        state.allowsTypingIntelligence && !state.secureField && state.captureTarget() == null &&
+            !state.composer.isTransliterating && !state.composer.isConversion
+
+    /**
+     * The proper spelling of the surah that [typed], the word being written,
+     * finishes naming behind the word "surah": "surah tahreem". The field is
+     * read only when the word could end a surah's name.
+     */
+    private fun surahNamed(
+        ic: InputConnection?,
+        typed: String,
+        state: KeyboardUiState,
+    ): com.wasimaster.wmkeyboard.core.quran.QuranText? {
+        if (ic == null || !takesQuranText(state) || !QuranSurahs.couldEndName(typed)) return null
+        val before = runCatching { ic.getTextBeforeCursor(QuranReference.WINDOW, 0)?.toString() }.getOrNull() ?: return null
+        return if (before.endsWith(typed)) QuranSurahs.match(before) else null
+    }
+
+    private fun trySurahName(ic: InputConnection, typed: String, state: KeyboardUiState): Boolean {
+        val named = surahNamed(ic, typed, state) ?: return false
+        return putQuranText(ic, named.consumed, named.text)
+    }
+
+    /**
+     * Types the ayah a reference before the caret names: `q2:255`,
+     * `2:255`, `surah kahf:10`. Digits and a colon never sit in the composing
+     * buffer, so it is read off the field, and only when a digit was the last
+     * thing typed.
+     */
+    private fun tryQuranReference(ic: InputConnection, state: KeyboardUiState): Boolean {
+        val reference = quranReference(ic, state) ?: return false
+        if (keepQuranReference) return false
+        val text = quranVerses.render(reference) ?: return false
+        return putQuranText(ic, reference.consumed, text)
+    }
+
+    private fun quranReference(ic: InputConnection, state: KeyboardUiState): QuranReference? {
+        // A colon can open an emoji query, which holds it and the digits behind it.
+        if (composing.any { !it.isDigit() && it !in ":-" } || !takesQuranText(state) || !quranVerses.available()) return null
+        val before = runCatching { ic.getTextBeforeCursor(QuranReference.WINDOW, 0)?.toString() }.getOrNull() ?: return null
+        return if (before.lastOrNull()?.isDigit() == true) QuranReference.atEnd(before) else null
+    }
+
+    /** The spacebar's green promise for a reference, as each digit of it lands. */
+    private fun previewQuranReference(ic: InputConnection, text: String, state: KeyboardUiState) {
+        if (composing.isNotEmpty()) return
+        val label = if (text.singleOrNull()?.isDigit() == true) quranReference(ic, state)?.label else null
+        if (SpacebarSnippetPreview.text.value != label) SpacebarSnippetPreview.text.value = label
+    }
+
+    /** Puts [text] in place of [consumed]. One backspace straight after gives [consumed] back. */
+    private fun putQuranText(ic: InputConnection, consumed: String, text: String): Boolean {
+        // What a backspace just gave back must not go straight in again.
+        if (consumed == patternMutedAfter) return false
+        stopVoiceForManualInput()
+        ic.beginBatchEdit()
+        ic.finishComposingText()
+        ic.deleteSurroundingText(consumed.length, 0)
+        ic.commitText(text, 1)
+        ic.endBatchEdit()
+        afterSnippetExpansion(inserted = text, original = consumed, caretParked = false, revertMax = QURAN_REVERT_MAX)
+        SpacebarSnippetPreview.text.value = null
+        return true
     }
 
     /**
@@ -59836,6 +59929,9 @@ private const val OCTOPUS_POOL_DEPTH = 4
 private const val SPACEBAR_FLASH_MS = 1600L
 /** How much of the field in front of the caret a multi-word trigger's preview reads. */
 private const val PREFIX_PREVIEW_WINDOW = 80
+
+/** Longest run of ayahs one backspace takes back whole. */
+private const val QURAN_REVERT_MAX = 4000
 
 /** Backspace presses closer together than this are one run, and keep deleting backwards. */
 private const val BACKSPACE_RUN_MS = 700L
